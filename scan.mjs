@@ -6722,7 +6722,8 @@ async function main() {
         await processJobs();
       }
     } catch (err) {
-      recordError(err, { retryable: true });
+      // A search run is one paid headless claude call: a failed one is not repeated.
+      recordError(err, { retryable: !company._isWebsearch });
     }
   });
 
