@@ -37,7 +37,7 @@
  *   node scan.mjs --help                       # print this usage block and exit
  */
 
-import { buildWorkplacePolicy, countryKeywordCodes, homeCountryCodes, isCountryKeyword, namesPlaceOutsideHome, trailingCountryCodes, withoutCityCountryCode, withoutForeignRegionCode } from './providers/_country.mjs';
+import { buildWorkplacePolicy, canonicalCountryName, countryKeywordCodes, homeCountryCodes, isCountryKeyword, namesPlaceOutsideHome, trailingCountryCodes, withoutCityCountryCode, withoutForeignRegionCode } from './providers/_country.mjs';
 import {
   closeSync,
   existsSync,
@@ -686,13 +686,24 @@ function compileUsStateAbbrev(abbr) {
 // "|" separate places too ("San Francisco, CA | Seattle, WA"), but before one a code
 // counts only after a comma. Without it the code can be a country or a foreign region:
 // "DE/FR", "Perth WA / Australia". So the TX in "Austin TX / Toronto, Canada" does not count.
+// The country slot can also hold a country name ("Perth, WA, Australia") and
+// can come before a postal code ("Perth, WA, AU, 6000"). A postal part is
+// skipped only when the part before it is a country code or name, so the FL in
+// "Coconut Creek, FL 33073" stays a state.
 const USPS_CODES = new Set(USPS_STATES.map(([, abbr]) => abbr));
 const splitPlaces = (text) => text.split(/[|/]/).filter((piece, i, all) => i === all.length - 1 || /,\s*\p{L}{2}(?!\p{L})/u.test(piece));
 
 function placesWithoutCountryCode(lower) {
   return lower.split(/[;·]/).flatMap(splitPlaces).flatMap((place) => {
-    const parts = place.split(',');
+    let parts = place.split(',');
+    const country = (part) => /^\p{L}{2}$/u.test(part) || Boolean(canonicalCountryName(part));
+    const beforePostal = parts.slice();
+    while (beforePostal.length > 2 && /\d/.test(beforePostal.at(-1))) beforePostal.pop();
+    if (beforePostal.length < parts.length && country(beforePostal.at(-1).trim())) parts = beforePostal;
     const code = parts.at(-1).trim();
+    if (parts.length >= 2 && !/^\p{L}{2}$/u.test(code) && canonicalCountryName(code)) {
+      return canonicalCountryName(code) === 'United States' ? [parts.slice(0, -1).join(',')] : [];
+    }
     if (parts.length < 2 || !/^\p{L}{2}$/u.test(code)) return [place];
     if (parts.length === 2) {
       const cityTail = /(?:^|[^\p{L}\p{M}\p{N}])(\p{L}{2})\s*$/u.exec(parts[0]);
