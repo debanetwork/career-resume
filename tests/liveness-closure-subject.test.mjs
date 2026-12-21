@@ -1,0 +1,158 @@
+// tests/liveness-closure-subject.test.mjs — a closure sentence is read by its
+// subject grammar, not by the two or three nouns a single pattern happened to
+// list.
+//
+// Measured on main @ 561b29bf: "This posting has expired", "The posting is no
+// longer available" and "This job listing is no longer available" came back
+// active while their "this job" twins expired. On a page that still offers an
+// Apply control the closed posting read active and stayed in every later scan;
+// on a page that offers none it read uncertain. Workable, Teamtailor and the
+// boards on the same layout write the notice with "posting", so the missing
+// noun is not an edge case.
+//
+// Run: node --test tests/liveness-closure-subject.test.mjs
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyLiveness } from '../liveness-core.mjs';
+
+const URL = 'https://careers.example.com/job/123';
+const FILLER = '\nWe build reliable systems and are looking for engineers to join our team for many years with great benefits, flexible hours and lots of growth. '.repeat(3);
+const NOW = new Date('2026-12-21T12:00:00Z');
+
+const classify = (body, applyControls = ['Apply now']) =>
+  classifyLiveness({ status: 200, requestedUrl: URL, finalUrl: URL, bodyText: `Senior Engineer\n${body}${FILLER}`, applyControls, now: NOW }).result;
+
+test('a closure sentence closes the posting whichever noun names it', () => {
+  for (const body of [
+    'This job posting is no longer available.',
+    'This job listing is no longer available.',
+    'The posting is no longer available.',
+    'That posting is no longer available.',
+    'This posting has expired.',
+    'This listing has expired.',
+    'The posting has expired.',
+    'This job listing has expired.',
+    'This posting has been withdrawn.',
+    'This posting is no longer open.',
+    'This posting is unavailable.',
+    'This job is unavailable.',
+    'This posting is not available anymore.',
+    'This job is not available anymore.',
+    'The job you are looking for is no longer available.',
+    'The posting you are looking for is no longer available.',
+    'Posting no longer available.',
+    'This job posting is no longer open for applications.',
+  ]) {
+    assert.equal(classify(body), 'expired', body);
+  }
+});
+
+test('the closure is read with no Apply control on the page too', () => {
+  // The same notices on a page whose controls were read and offered none.
+  for (const body of ['This posting has expired.', 'The posting is no longer available.', 'Posting no longer available.']) {
+    assert.equal(classify(body, []), 'expired', body);
+  }
+});
+
+test('live copy about the region, the applicant group or the channel stays active', () => {
+  for (const body of [
+    'This posting is no longer available in your region.',
+    'This posting is no longer available to external candidates.',
+    'This posting is no longer available in this country.',
+    'This opening is closed to external candidates.',
+    'This posting is closed to external applicants; internal candidates can still apply.',
+    'This posting is not available for remote work in the EU.',
+    'This listing is no longer available in London; it remains open in Leeds.',
+    'This posting is no longer advertised on LinkedIn; apply on our website.',
+    'This posting is closed-loop control of the platform.',
+    'This posting is not available in all states.',
+    'The posting date is no longer visible in the header.',
+  ]) {
+    assert.equal(classify(body), 'active', body);
+  }
+});
+
+test('a conditional that ends in closure wording stays active', () => {
+  for (const body of [
+    'Applications will be accepted until the position has been filled.',
+    'We stop accepting applications once the posting has been filled.',
+    'Apply until Friday. The position has been filled.',
+  ]) {
+    const want = body.startsWith('Apply until Friday') ? 'expired' : 'active';
+    assert.equal(classify(body), want, body);
+  }
+});
+
+test('applications closed for this posting is the same notice as applications closed', () => {
+  assert.equal(classify('Applications for this job are now closed.'), 'expired');
+  assert.equal(classify('Applications for this posting are closed.'), 'expired');
+  // A group qualifier keeps it live copy.
+  assert.equal(classify('Applications for this job are closed to agencies only.'), 'active');
+  // A question is page boilerplate, not a statement about this posting.
+  assert.equal(classify('Applications closed? Try another search.'), 'active');
+});
+
+test('a closure noun inside another subject is not a posting notice', () => {
+  // CodeRabbit on #9675: the bare subject matched "requisition" inside a
+  // procurement duty, and a closure about another posting closed this one.
+  for (const body of [
+    'Ensure each purchase requisition is closed after delivery.',
+    'The previous posting has expired.',
+    'The other posting is closed.',
+    'The former posting has expired.',
+    'The original posting is closed.',
+  ]) {
+    assert.equal(classify(body), 'active', body);
+  }
+  // The notice with no determiner still closes the posting it sits on.
+  assert.equal(classify('Posting no longer available.'), 'expired');
+});
+
+test('a group or channel qualifier keeps the notice live on every path', () => {
+  for (const body of [
+    'This posting is unavailable for applicants outside Canada; Canadian applicants may apply.',
+    'Applications for this job are closed to candidates outside Canada; Canadian candidates may apply.',
+    'This posting is no longer being advertised on LinkedIn; apply on our website.',
+    'The posting is no longer offered via LinkedIn; apply directly.',
+    'This posting is not available anymore in London; it remains open in Leeds.',
+  ]) {
+    assert.equal(classify(body), 'active', body);
+  }
+  // Unqualified, the same wording is a closure.
+  assert.equal(classify('This posting is not available anymore.'), 'expired');
+  assert.equal(classify('This posting is no longer offered.'), 'expired');
+});
+
+test('a noun that only opens a wrapped line is no notice of its own', () => {
+  // CodeRabbit on #9675: the bare-noun rule counted any line-start noun, so the
+  // noun of a wrapped sentence read as a notice and closed a live posting.
+  assert.equal(classify('The previous\nposting has expired.'), 'active');
+  assert.equal(classify('If the\nposting is unavailable, contact recruiting.'), 'active');
+});
+
+test('a notice that does stand on its own line is still read', () => {
+  assert.equal(classify('Posting no longer available.'), 'expired');
+  // Under a heading, and after a finished sentence.
+  assert.equal(classify('Job details\nPosting no longer available.'), 'expired');
+  assert.equal(classify('Applications are reviewed weekly.\nPosting no longer available.'), 'expired');
+});
+
+test('a wrapped former subject stays active', () => {
+  // CodeRabbit on #9675: `former` continues the subject the way `previous` does.
+  assert.equal(classify('The former\nposting has expired.'), 'active');
+  assert.equal(classify('The former posting has expired.'), 'active');
+});
+
+test('a blank line before the notice makes it stand alone', () => {
+  // CodeRabbit on #9675: a paragraph break is not a wrapped line, and the
+  // normalizer collapsed it to one.
+  assert.equal(classify('Find your next opportunity with our engineering team\n\nPosting no longer available.'), 'expired');
+});
+
+test('a long title does not read as wrapped prose', () => {
+  // CodeRabbit on #9675: a title is longer than six words and still no sentence.
+  assert.equal(classify('Senior Platform Engineer, Distributed Systems, Remote United States (Hybrid)\nPosting no longer available.'), 'expired');
+  // A long wrapped sentence is still a wrapped sentence.
+  assert.equal(classify('Our team is growing and we have been hiring for this role since last year\nposting has expired.'), 'active');
+});
