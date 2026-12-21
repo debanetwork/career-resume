@@ -2298,9 +2298,10 @@ const RECHECKABLE_SCAN_HISTORY_STATUSES = new Set(['added', 'skipped_expired', '
  * appended the same rows again. A URL already carrying a row with the same
  * status is skipped, and so is a second listing of one URL within this scan.
  * A different status still writes, so a posting whose verdict changes is
- * recorded again.
+ * recorded again. So does an offer with `placeLearned`: its page named a place
+ * the earlier row does not have, and the next scan filters on the latest row.
  *
- * @param {Array<{url: string}>} offers
+ * @param {Array<{url: string, placeLearned?: boolean}>} offers
  * @param {string} status
  * @param {string} [scanHistoryText] - Full scan-history.tsv contents.
  */
@@ -2335,10 +2336,10 @@ function unrecordedOffersByStatus(buckets, eachLine) {
     if (keys.has(key)) recorded.get(rowStatus).add(key);
   });
   return buckets.map(([status, offers]) => {
-    const seenHere = new Set(recorded.get(status));
+    const seenHere = new Set();
     return offers.filter((offer) => {
       const key = seenJobKey(offer.url);
-      if (seenHere.has(key)) return false;
+      if (seenHere.has(key) || (recorded.get(status).has(key) && !offer.placeLearned)) return false;
       seenHere.add(key);
       return true;
     });
@@ -4287,21 +4288,29 @@ export function loadFingerprintHistory(historyPath = SCAN_HISTORY_PATH) {
  *   records, from any status.
  * - `historyDates` (with `ageCutoff`): earliestHistoryDates' map, from any
  *   status, for the posting-age filter (#8748).
+ * - `skippedLocations` (with `places`): the place on each posting's latest
+ *   `skipped_location` row, for a list that gives no location.
  *
  * @param {(fn: (line: string) => void) => void} eachLine - Line source:
  *   forEachScanHistoryLine for a path, forEachScanHistoryTextLine for text.
- * @param {{attributeKeys?: Set<string>|null, fingerprints?: boolean, rows?: boolean, ageCutoff?: number|null}} [want]
+ * @param {{attributeKeys?: Set<string>|null, fingerprints?: boolean, rows?: boolean, ageCutoff?: number|null, places?: boolean}} [want]
  */
-function readDedupHistory(eachLine, { attributeKeys = null, fingerprints = false, rows = false, ageCutoff = null } = {}) {
+function readDedupHistory(eachLine, { attributeKeys = null, fingerprints = false, rows = false, ageCutoff = null, places = false } = {}) {
   const historyRows = [];
   const postingAttributes = new Map();
   const fingerprintHistory = [];
+  const skippedLocations = new Map();
   const wantAttributes = attributeKeys && attributeKeys.size > 0;
   const ages = Number.isFinite(ageCutoff) ? earliestHistoryDates(ageCutoff) : null;
   eachLine((line) => {
     if (!line.trim()) return;
     if (ages) ages.add(line);
-    const observational = OBSERVATIONAL_SCAN_HISTORY_STATUSES.has(scanHistoryCell(line, 'status') || 'added');
+    const status = scanHistoryCell(line, 'status') || 'added';
+    const observational = OBSERVATIONAL_SCAN_HISTORY_STATUSES.has(status);
+    if (places && status === 'skipped_location') {
+      const place = scanHistoryCell(line, 'location').trim();
+      if (place) skippedLocations.set(seenJobKey(scanHistoryCell(line, 'url').trim()), place);
+    }
     const keepRow = rows && !observational;
     const keepFingerprint = fingerprints && scanHistoryCell(line, 'fingerprint').trim() !== '';
     const keepAttributes = wantAttributes
@@ -4315,7 +4324,7 @@ function readDedupHistory(eachLine, { attributeKeys = null, fingerprints = false
       if (record) fingerprintHistory.push(record);
     }
   });
-  return { historyRows, postingAttributes, fingerprintHistory, historyDates: ages ? ages.dates : new Map() };
+  return { historyRows, postingAttributes, fingerprintHistory, skippedLocations, historyDates: ages ? ages.dates : new Map() };
 }
 
 /**
@@ -4335,7 +4344,7 @@ function readDedupHistory(eachLine, { attributeKeys = null, fingerprints = false
  *   Scan-history recheck policy, shared by the URL and company+role sets.
  * @param {(name: unknown) => string} [canonicalize=defaultCompanyNormalizer] -
  *   Company canonicalizer for the role keys.
- * @returns {{seen: Set<string>, recheckEligible: number, seenCompanyRoles: Set<string>, seenCompanyRoleBases: Set<string>, seenCompanyRoleRequisitions: Map<string, Set<string>>, locatedRequisitionsByBase: Map<string, Set<string>>, seenCompanyRoleLanguages: Map<string, Set<string>>, locatedLanguagesByBase: Map<string, Set<string>>, fingerprintHistory: Array<{url: string, dateStr: string, company: string, title: string, fingerprint: string}>, historyDates: Map<string, number>}}
+ * @returns {{seen: Set<string>, recheckEligible: number, seenCompanyRoles: Set<string>, seenCompanyRoleBases: Set<string>, seenCompanyRoleRequisitions: Map<string, Set<string>>, locatedRequisitionsByBase: Map<string, Set<string>>, seenCompanyRoleLanguages: Map<string, Set<string>>, locatedLanguagesByBase: Map<string, Set<string>>, fingerprintHistory: Array<{url: string, dateStr: string, company: string, title: string, fingerprint: string}>, historyDates: Map<string, number>, skippedLocations: Map<string, string>}}
  */
 // Same path seam as loadSeenUrls/appendToPipeline: anchored defaults, explicit
 // paths for a caller with its own lane or a test with a fixture.
@@ -4345,15 +4354,16 @@ export function loadDedupSnapshot(policy = {}, canonicalize = defaultCompanyNorm
   applicationsPath = APPLICATIONS_PATH,
   includeLocation = false,
   ageCutoff = null,
+  places = false,
 } = {}) {
   const pipelineText = readIfExists(pipelinePath);
   const applicationsText = readIfExists(applicationsPath);
   // One streamed pass over the history, keeping only what the readers below
   // use (seen URLs, posting attributes, company roles, fingerprints). The file
   // is never held whole: at a few hundred MB that alone cost over a GB.
-  const { historyRows, postingAttributes, fingerprintHistory, historyDates } = readDedupHistory(
+  const { historyRows, postingAttributes, fingerprintHistory, historyDates, skippedLocations } = readDedupHistory(
     (fn) => forEachScanHistoryLine(scanHistoryPath, fn),
-    { rows: true, fingerprints: true, ageCutoff, attributeKeys: postingAttributeLookupKeys(applicationsText, pipelineText, localJdPostingUrl) },
+    { rows: true, fingerprints: true, ageCutoff, places, attributeKeys: postingAttributeLookupKeys(applicationsText, pipelineText, localJdPostingUrl) },
   );
   const { seen, recheckEligible, identityPromotableUrls, variants: seenUrlVariants } = collectSeenUrls(
     { pipelineText, applicationsText, historyRows },
@@ -4379,7 +4389,7 @@ export function loadDedupSnapshot(policy = {}, canonicalize = defaultCompanyNorm
     resolveLocalRef: localJdPostingUrl,
     postingAttributes,
   });
-  return { seen, identityPromotableUrls, recheckEligible, seenUrlVariants, seenCompanyRoles, seenCompanyRoleBases, seenCompanyRoleRequisitions, locatedRequisitionsByBase, seenCompanyRoleLanguages, locatedLanguagesByBase, fingerprintHistory, historyDates };
+  return { seen, identityPromotableUrls, recheckEligible, seenUrlVariants, seenCompanyRoles, seenCompanyRoleBases, seenCompanyRoleRequisitions, locatedRequisitionsByBase, seenCompanyRoleLanguages, locatedLanguagesByBase, fingerprintHistory, historyDates, skippedLocations };
 }
 
 // Standard skeleton created on fresh install — matches the format documented
@@ -4543,12 +4553,14 @@ function keysInScanHistory(eachLine, status, policy = {}, candidates = null) {
 
 function offersMissingFromHistory(offers, status, eachLine, policy = {}) {
   const candidates = new Set(offers.map(offerWriteKey).filter(Boolean));
-  const keys = keysInScanHistory(eachLine, status, policy, candidates);
+  const recorded = keysInScanHistory(eachLine, status, policy, candidates);
+  const written = new Set();
   const fresh = [];
   for (const offer of offers) {
     const key = offerWriteKey(offer);
-    if (!key || keys.has(key)) continue;
-    keys.add(key);
+    // `placeLearned`: see unrecordedOffers.
+    if (!key || written.has(key) || (recorded.has(key) && !offer.placeLearned)) continue;
+    written.add(key);
     fresh.push(offer);
   }
   return fresh;
@@ -6014,9 +6026,13 @@ async function main() {
   const dedupSnapshot = loadDedupSnapshot(historyPolicy, canonicalizeCompany, {
     includeLocation: dedupIncludeLocation,
     ageCutoff: postingAgeFilter.cutoff,
+    // Only a provider with a detail-page hook can meet a place it learned before.
+    // A local parser that fails falls back to the board's own provider.
+    places: targets.some(({ _provider }) => _provider?.id === 'local-parser' || typeof _provider?.enrichDate === 'function'),
   });
   // #8748: the earliest date scan-history knows for a URL, for the age filter.
   const historyDates = dedupSnapshot.historyDates ?? new Map();
+  const skippedLocations = dedupSnapshot.skippedLocations ?? new Map();
   const seenUrls = dedupSnapshot.seen;
   const seenUrlVariants = dedupSnapshot.seenUrlVariants ?? new Map();
   const seenCompanyRoles = dedupSnapshot.seenCompanyRoles;
@@ -6311,6 +6327,7 @@ async function main() {
       const companySkipTiers = entrySkipTiers(company);
       const { titleGate: companyTitleGate, rawFilter: companyRawTitleFilter } = resolveEntryTitleGate(company);
       const orderedJobs = preferredLanguageRank ? orderByPreferredLanguage(jobs, preferredLanguageRank) : jobs;
+      const detailReads = { failedInARow: 0 };
       for (const job of orderedJobs) {
         const listingToken = refreshListingKey(job);
         // #3438. Presence accounting only — no verdict, no rejection. It runs
@@ -6397,24 +6414,41 @@ async function main() {
         // job.title is passed so a role whose remoteness is stated in the title
         // ("Program Manager - Remote") isn't rejected for a city-only location.
         const locationUrl = normalizeUrlForDedup(job.url);
+        // An earlier read of this posting's page dropped it for its place. The list
+        // still gives none ("N/A" on iCIMS), so filter on that place instead of reading
+        // the page again. Once the filter allows it, the page is read for its place now.
+        const placeKey = seenJobKey(offerPostingUrl(job) || job.url);
+        const knownPlace = typeof provider.enrichDate === 'function' && /^(?:n\/?a)?$/i.test(String(job.location ?? '').trim())
+          ? skippedLocations.get(placeKey) ?? '' : '';
         const employerRejected = company._isBoard && employerLocationRejected.has(locationUrl)
           && !employerLocationAccepted.has(locationUrl);
-        if (employerRejected || !locationFilter(job.location, job.url, job.title, job)) {
-          if (!company._isBoard) employerLocationRejected.add(locationUrl);
-          totalFilteredLocation++;
-          st.location++;
-          if (!dryRun) locationFilteredOffers.push({ ...job, source: sourceName });
-          continue;
-        }
-        if (!company._isBoard) employerLocationAccepted.add(locationUrl);
+        let placeLearned = false;
+        let locationKept = !employerRejected && locationFilter(knownPlace || job.location, job.url, job.title, job);
         // A list with no date (iCIMS, Radancy, JibeApply) gets one detail-page read
         // for a posting this scan would otherwise keep, so it enters history
         // with its real posted date. A posting already seen, or one the salary,
         // workplace, or employment-type filter drops below, is not read.
-        if (!titleMissed && !isOfferSeen(job, seenUrls, dedupSnapshot.identityPromotableUrls)
+        if (locationKept && !titleMissed && !isOfferSeen(job, seenUrls, dedupSnapshot.identityPromotableUrls)
           && salaryFilter(job.salary) && workplaceFilter(job.workplaceType) && employmentTypeFilter(job.employmentType)) {
-          await enrichUndatedPosting(provider, job, ctx);
+          const listedLocation = job.location;
+          await enrichUndatedPosting(provider, job, ctx, detailReads);
+          // The page can also fill an empty list location (iCIMS), so the filter
+          // that let the posting through has to see the place it found, or that the
+          // page no longer names the remembered one.
+          if (knownPlace || job.location !== listedLocation) {
+            locationKept = locationFilter(job.location, job.url, job.title, job);
+            placeLearned = job.location !== listedLocation && job.location !== knownPlace;
+          }
         }
+        if (!locationKept) {
+          if (!company._isBoard) employerLocationRejected.add(locationUrl);
+          totalFilteredLocation++;
+          st.location++;
+          if (placeLearned) skippedLocations.set(placeKey, job.location);
+          if (!dryRun) locationFilteredOffers.push({ ...job, source: sourceName, placeLearned });
+          continue;
+        }
+        if (!company._isBoard) employerLocationAccepted.add(locationUrl);
         const knownSince = historyDates.get(seenJobKey(offerPostingUrl(job) || job.url));
         if (!postingAgeFilter(job.postedAt, job.minAgeDays, knownSince)) {
           totalFilteredPostingAge++;
