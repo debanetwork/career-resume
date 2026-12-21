@@ -32,8 +32,7 @@ const isJobPosting = (node) => {
  * @returns {number|undefined}
  */
 export function postedAtFromJsonLd(html) {
-  const nodes = jsonLdNodes(html).filter((n) => n && typeof n === 'object' && n.datePosted);
-  const node = nodes.find(isJobPosting) ?? nodes[0];
+  const node = jsonLdNodes(html).find((n) => isJobPosting(n) && n.datePosted);
   if (!node) return undefined;
   const ms = Date.parse(String(node.datePosted));
   return Number.isNaN(ms) ? undefined : ms;

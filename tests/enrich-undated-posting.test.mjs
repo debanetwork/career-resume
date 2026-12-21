@@ -55,3 +55,8 @@ test('inverse: a dateModified-only page is rejected, never dated from it', () =>
 test('inverse: a provider that throws never rejects out of enrichUndatedPosting', async () => {
   await assert.doesNotReject(enrichUndatedPosting({ enrichDate: async () => { throw new Error('x'); } }, {}, {}));
 });
+
+test('postedAtFromJsonLd never takes another node\'s date when the JobPosting has none', () => {
+  const html = ld([{ '@type': 'DiscussionForumPosting', datePosted: '2026-11-02' }, { '@type': 'JobPosting' }]);
+  assert.equal(postedAtFromJsonLd(html), undefined);
+});
